@@ -116,6 +116,20 @@ public:
 	/** @brief Ends the current timing pass and records the CPU/GPU timestamps. */
 	void EndPass();
 
+	/**
+	 * @brief Stands in for the nestable pass timer of later Community Shaders builds.
+	 * This build's profiler has one open pass at a time, and Soft Body's passes would open inside others
+	 * and spoil their timings, so nothing is timed.
+	 */
+	class ScopedPass
+	{
+	public:
+		ScopedPass(Profiler&, std::string_view) {}
+		~ScopedPass() {}
+		ScopedPass(const ScopedPass&) = delete;
+		ScopedPass& operator=(const ScopedPass&) = delete;
+	};
+
 	/** @brief Ends the current profiling frame and advances the ring buffer write cursor. */
 	void EndFrame();
 

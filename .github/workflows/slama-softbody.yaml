@@ -1,0 +1,74 @@
+name: "Slama 10.3 + Soft Body"
+
+# Builds Community Shaders 1.9.0 (Jiaye's 2026-10-03 build, 6b6747e01) with Twisted Shaders' Soft Body,
+# and packs only the files that go over the Slama TuLED mod.
+on:
+    push:
+        branches: [slama-softbody]
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: slama-softbody
+    cancel-in-progress: true
+
+jobs:
+    build:
+        runs-on: windows-2025
+        timeout-minutes: 180
+        steps:
+            - uses: actions/checkout@v6
+              with:
+                  fetch-depth: 1
+                  persist-credentials: false
+
+            - name: Fetch the submodules the build uses
+              shell: bash
+              run: |
+                  git config --global core.longpaths true
+                  git submodule update --init --recursive --depth 1 extern/CommonLibSSE-NG extern/FidelityFX-SDK extern/NRD extern/Streamline-DX12
+
+            - name: Check descriptor bits and compile the Soft Body shader variants
+              shell: bash
+              run: |
+                  python tools/softbody-compat.py --root .
+                  python tools/softbody-shader-check.py --root .
+
+            - name: Setup Build Environment
+              uses: ./.github/actions/setup-build-environment
+              with:
+                  cache-key-suffix: slama-softbody
+                  cmake-preset: ALL
+                  build-dir: build/ALL
+
+            - name: Build the plugin
+              shell: pwsh
+              run: |
+                  cmake --preset ALL -DBUILD_SHADER_TESTS=OFF -DZIP_TO_DIST=OFF -DAIO_ZIP_TO_DIST=OFF -DAUTO_PLUGIN_DEPLOYMENT=OFF
+                  if ($LASTEXITCODE) { exit $LASTEXITCODE }
+                  cmake --build build/ALL --config Release --target CommunityShaders --parallel
+                  exit $LASTEXITCODE
+
+            - name: Pack
+              shell: bash
+              run: |
+                  out=pack
+                  mkdir -p $out/SKSE/Plugins $out/Shaders/Common
+                  dll=$(find build/ALL -name CommunityShaders.dll -path '*Release*' | head -1)
+                  cp "$dll" "${dll%.dll}.pdb" $out/SKSE/Plugins/
+                  grep -q CS_GetVertexDeformationAPI "$dll" || { echo "::error::The DLL does not export the Soft Body API"; exit 1; }
+                  cp package/Shaders/{Lighting,Effect,Utility}.hlsl $out/Shaders/
+                  cp package/Shaders/Common/SharedData.hlsli $out/Shaders/Common/
+                  cp -r "features/Soft Body/Shaders/." $out/Shaders/
+                  cp COPYING EXCEPTIONS.md include/CSVertexDeformationRecords.LICENSE $out/
+                  echo "Source: https://github.com/${{ github.repository }}/tree/${{ github.sha }}" > $out/SOURCE.txt
+                  find $out -type f | sort
+
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: Slama-SoftBody
+                  path: pack/
+                  if-no-files-found: error
+                  retention-days: 30

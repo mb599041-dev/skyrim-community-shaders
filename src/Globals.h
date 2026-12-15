@@ -47,6 +47,7 @@ struct PostProcessing;
 struct Skin;
 struct PseudoSunBounce;
 struct ScreenshotFeature;
+struct SoftBody;
 struct SceneManager;
 
 class State;
@@ -147,6 +148,7 @@ namespace globals
 		extern PostProcessing postProcessing;
 		extern Skin skin;
 		extern PseudoSunBounce pseudoSunBounce;
+		extern SoftBody softBody;
 
 	}
 

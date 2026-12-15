@@ -14,6 +14,7 @@
 #include "Utils/D3D.h"
 
 #include "Features/DynamicCubemaps.h"
+#include "Features/SoftBody.h"
 
 #include "Plugin.h"
 
@@ -149,6 +150,9 @@ namespace SIE
 				if ((descriptor & static_cast<uint32_t>(ShaderCache::LightingShaderFlags::AnisoLighting)) != 0) {
 					defines[lastIndex++] = { "GLINT", nullptr };
 				}
+			}
+			if ((descriptor & static_cast<uint32_t>(ShaderCache::LightingShaderFlags::SoftBody)) != 0) {
+				defines[lastIndex++] = { globals::features::softBody.GetShaderDefineName().data(), nullptr };
 			}
 
 			for (auto* feature : Feature::GetFeatureList()) {
@@ -475,6 +479,9 @@ namespace SIE
 			if (descriptor & static_cast<uint32_t>(ShaderCache::EffectShaderFlags::Deferred)) {
 				defines[lastIndex++] = { "DEFERRED", nullptr };
 			}
+			if (descriptor & static_cast<uint32_t>(ShaderCache::EffectShaderFlags::SoftBody)) {
+				defines[lastIndex++] = { globals::features::softBody.GetShaderDefineName().data(), nullptr };
+			}
 
 			for (auto* feature : Feature::GetFeatureList()) {
 				if (feature->loaded && feature->HasShaderDefine(RE::BSShader::Type::Effect)) {
@@ -677,6 +684,12 @@ namespace SIE
 			}
 			if (descriptor & static_cast<uint32_t>(LocalMapFogOfWar)) {
 				defines[lastIndex++] = { "LOCALMAP_FOGOFWAR", nullptr };
+			}
+			if (descriptor & static_cast<uint32_t>(SoftBody)) {
+				defines[lastIndex++] = { globals::features::softBody.GetShaderDefineName().data(), nullptr };
+				if (::SoftBody::CanCurveUtility(descriptor)) {
+					defines[lastIndex++] = { "SOFT_BODY_UTILITY_CURVE", nullptr };
+				}
 			}
 
 			if (hasShadowMask) {
@@ -2601,6 +2614,16 @@ namespace SIE
 					profile = "ps_5_0";
 					cacheExt = L".pso";
 					break;
+				case StandaloneShaderClass::Hull:
+					stageName = "hull";
+					profile = "hs_5_0";
+					cacheExt = L".hso";
+					break;
+				case StandaloneShaderClass::Domain:
+					stageName = "domain";
+					profile = "ds_5_0";
+					cacheExt = L".dso";
+					break;
 				default:
 					stageName = "compute";
 					profile = "cs_5_0";
@@ -2632,6 +2655,14 @@ namespace SIE
 					if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '=')
 						c = '_';
 				}
+				// A lighting technique's defines make a file name longer than Windows allows
+				constexpr size_t kMaxDefineSlug = 120;
+				if (defineSlug.size() > kMaxDefineSlug) {
+					uint64_t hash = 14695981039346656037ull;
+					for (const auto c : defineSlug)
+						hash = (hash ^ static_cast<unsigned char>(c)) * 1099511628211ull;
+					defineSlug = std::format("{:016X}", hash);
+				}
 				const std::wstring entryPointW(entryPoint.begin(), entryPoint.end());
 				const auto globalDefinesSuffixNarrow = Util::GetShaderDefinesSuffix(state->shaderDefinesString);
 				const std::wstring globalDefinesSuffix(globalDefinesSuffixNarrow.begin(), globalDefinesSuffixNarrow.end());
@@ -2656,6 +2687,20 @@ namespace SIE
 						{
 							ID3D11PixelShader* created = nullptr;
 							HRESULT hr = device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &created);
+							shader = created;
+							return hr;
+						}
+					case StandaloneShaderClass::Hull:
+						{
+							ID3D11HullShader* created = nullptr;
+							HRESULT hr = device->CreateHullShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &created);
+							shader = created;
+							return hr;
+						}
+					case StandaloneShaderClass::Domain:
+						{
+							ID3D11DomainShader* created = nullptr;
+							HRESULT hr = device->CreateDomainShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &created);
 							shader = created;
 							return hr;
 						}
@@ -2725,6 +2770,10 @@ namespace SIE
 						macros.push_back({ "COMPUTESHADER", "" });
 					else if (shaderClass == StandaloneShaderClass::Pixel)
 						macros.push_back({ "PSHADER", "" });
+					else if (shaderClass == StandaloneShaderClass::Hull)
+						macros.push_back({ "HULLSHADER", "" });
+					else if (shaderClass == StandaloneShaderClass::Domain)
+						macros.push_back({ "DOMAINSHADER", "" });
 					else
 						macros.push_back({ "VSHADER", "" });
 					macros.push_back({ "WINPC", "" });
@@ -3110,6 +3159,19 @@ namespace SIE
 		SIE::SShaderCache::GetShaderDefines(shader, descriptor, std::span{ defines });
 
 		return SIE::SShaderCache::MergeDefinesString(defines, true);
+	}
+
+	std::vector<std::pair<const char*, const char*>> ShaderCache::GetTechniqueDefines(const RE::BSShader& shader, uint32_t descriptor)
+	{
+		std::array<D3D_SHADER_MACRO, 64> macros{};
+		SIE::SShaderCache::GetShaderDefines(shader, descriptor, std::span{ macros });
+		std::vector<std::pair<const char*, const char*>> defines;
+		for (const auto& macro : macros) {
+			if (!macro.Name)
+				break;
+			defines.emplace_back(macro.Name, macro.Definition);
+		}
+		return defines;
 	}
 
 	uint64_t ShaderCache::GetCachedHitTasks()

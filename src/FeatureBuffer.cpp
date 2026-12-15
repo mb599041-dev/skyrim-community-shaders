@@ -19,6 +19,7 @@
 #include "Features/ScreenSpacePointLightShadows.h"
 #include "Features/ScreenSpaceReflections.h"
 #include "Features/Skin.h"
+#include "Features/SoftBody.h"
 #include "Features/Skylighting.h"
 #include "Features/TerrainBlending.h"
 #include "Features/TerrainShadows.h"
@@ -71,5 +72,6 @@ std::pair<unsigned char*, size_t> GetFeatureBufferData(bool a_inWorld)
 		globals::features::vanillaFresnel.settings,
 		globals::features::horizonFix.GetCommonBufferData(),
 		globals::features::physicalSky.cbData,
-		globals::features::pseudoSunBounce.settings);
+		globals::features::pseudoSunBounce.settings,
+		globals::features::softBody.GetCommonBufferData());
 }

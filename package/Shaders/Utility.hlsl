@@ -4,6 +4,10 @@
 #include "Common/Random.hlsli"
 #include "Common/SharedData.hlsli"
 #include "Common/Skinned.hlsli"
+
+#if defined(SOFT_BODY)
+#	include "SoftBody/SoftBody.hlsli"
+#endif
 #if defined(RENDER_SHADOWMASK) || defined(RENDER_SHADOWMASKSPOT) || defined(RENDER_SHADOWMASKPB) || defined(RENDER_SHADOWMASKDPB)
 #	define RENDER_SHADOWMASK_ANY
 #endif
@@ -29,7 +33,7 @@ struct VS_INPUT
 #endif
 };
 
-struct VS_OUTPUT
+struct RasterOutput
 {
 	float4 PositionCS: SV_POSITION0;
 
@@ -70,6 +74,16 @@ struct VS_OUTPUT
 #endif
 };
 
+#if defined(SOFT_BODY_UTILITY_CURVE) && defined(SKINNED) && !defined(PSHADER)
+struct VS_OUTPUT : RasterOutput
+{
+	SoftBody::CurvePoint SoftBodyCurve;
+	float3 SoftBodyWorldPosition: TEXCOORD18;
+};
+#else
+typedef RasterOutput VS_OUTPUT;
+#endif
+
 #ifdef VSHADER
 cbuffer PerTechnique : register(b0)
 {
@@ -96,9 +110,17 @@ float2 SmoothSaturate(float2 value)
 	return value * value * (3 - 2 * value);
 }
 
+#	if defined(SOFT_BODY_VS)
+VS_OUTPUT main(VS_INPUT input, uint vertexID : SV_VertexID)
+#	else
 VS_OUTPUT main(VS_INPUT input)
+#	endif
 {
 	VS_OUTPUT vsout;
+#	if defined(SOFT_BODY_VS) && defined(SOFT_BODY_UTILITY_CURVE)
+	vsout.SoftBodyCurve = (SoftBody::CurvePoint)0;
+	vsout.SoftBodyWorldPosition = 0.0;
+#	endif
 
 #	if (defined(RENDER_DEPTH) && defined(RENDER_SHADOWMASK_ANY)) || SHADOWFILTER == 2
 	vsout.PositionCS.xy = input.PositionMS.xy;
@@ -137,6 +159,16 @@ VS_OUTPUT main(VS_INPUT input)
 	float3x4 worldMatrix = Skinned::GetBoneTransformMatrix(Bones, boneIndices, FrameBuffer::CameraPosAdjust.xyz, input.BoneWeights);
 	precise float4 positionWS = float4(mul(positionMS, transpose(worldMatrix)), 1);
 
+#			if defined(SOFT_BODY_VS)
+	// Same deformation as Lighting.hlsl, so depth and shadow passes match the lit shape
+	SoftBody::Deformation softBody = SoftBody::Load(vertexID);
+	positionWS.xyz += softBody.Offset;
+#				if defined(SOFT_BODY_UTILITY_CURVE)
+	vsout.SoftBodyCurve = SoftBody::GetCurvePoint(softBody, mul(softBody.Rotation, (float3x3)worldMatrix), FrameBuffer::CameraViewProj);
+	vsout.SoftBodyWorldPosition = positionWS.xyz;
+#				endif
+#			endif
+
 	positionCS = mul(FrameBuffer::CameraViewProj, positionWS);
 #		else
 	precise float4x4 modelViewProj = mul(FrameBuffer::CameraViewProj, World);
@@ -162,7 +194,11 @@ VS_OUTPUT main(VS_INPUT input)
 #		if defined(RENDER_NORMAL)
 	float3 normalVS = float3(1, 1, 1);
 #			if defined(SKINNED)
+#				if defined(SOFT_BODY_VS)
+	float3x3 boneRSMatrix = mul(softBody.Rotation, (float3x3)worldMatrix);
+#				else
 	float3x3 boneRSMatrix = Skinned::GetBoneRSMatrix(Bones, boneIndices, input.BoneWeights);
+#				endif
 	normalMS = normalize(mul(normalMS, transpose(boneRSMatrix)));
 	normalVS = mul(FrameBuffer::CameraView, float4(normalMS, 0)).xyz;
 #			else
@@ -246,6 +282,37 @@ VS_OUTPUT main(VS_INPUT input)
 
 	return vsout;
 }
+#endif
+
+// The depth pass and the flat-projection shadow map passes are drawn curved; the Soft Body feature binds
+// these stages for nothing else
+#if defined(SOFT_BODY_CURVE) && defined(SOFT_BODY_UTILITY_CURVE)
+#	define SOFT_BODY_CLIP PositionCS
+#	define SOFT_BODY_WORLD SoftBodyWorldPosition
+#	include "SoftBody/Hull.hlsli"
+
+#	if defined(DOMAINSHADER)
+[domain("tri")] RasterOutput main(SoftBody::PatchConstants constants, float3 uvw : SV_DomainLocation, const OutputPatch<VS_OUTPUT, 3> patch) {
+	RasterOutput vsout;
+	SOFT_BODY_BLEND(PositionCS);
+#		if defined(ALPHA_TEST) && (defined(RENDER_DEPTH) || defined(RENDER_SHADOWMAP)) || defined(ADDITIONAL_ALPHA_MASK)
+	SOFT_BODY_BLEND(TexCoord1);
+#		endif
+#		if defined(ALPHA_TEST) && defined(VC) && !defined(TREE_ANIM)
+	SOFT_BODY_BLEND(Alpha);
+#		endif
+
+	vsout.PositionCS += SoftBody::GetBulge(patch[0].SoftBodyCurve, patch[1].SoftBodyCurve, patch[2].SoftBodyCurve,
+		patch[0].SoftBodyWorldPosition, patch[1].SoftBodyWorldPosition, patch[2].SoftBodyWorldPosition, uvw).Clip;
+#		if defined(RENDER_SHADOWMAP) && defined(RENDER_SHADOWMAP_CLAMPED)
+	vsout.PositionCS.z = max(0, vsout.PositionCS.z);
+#		endif
+#		if defined(ALPHA_TEST) && (defined(RENDER_DEPTH) || defined(RENDER_SHADOWMAP)) || defined(ADDITIONAL_ALPHA_MASK)
+	vsout.TexCoord1.xy = vsout.PositionCS.zw;
+#		endif
+	return vsout;
+}
+#	endif
 #endif
 
 typedef VS_OUTPUT PS_INPUT;
@@ -346,6 +413,182 @@ float SampleDualParaboloidShadowPCF(Texture2DArray<float4> tex, SamplerCompariso
 	}
 	return visibility / 8.0;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Local edit 2026-10-01 (v1) / 2026-10-17 (v2.5), omni / hemisphere shadow lights only.
+// Original file and work log: <mod root>\_SSPLS_edit_20261001.
+// SampleDualParaboloidShadowPCF rotates its 8 taps by per-pixel per-frame noise (grain that relies on TAA/DLSS)
+// and compares every tap against the centre depth, so on surfaces at an angle to the light the taps hit the
+// receiver itself: layered acne bands, worst on paraboloid maps whose texels are large.
+// v1 kept the 8 taps without rotation and moved each tap's compare value along the receiver plane, but dropped
+// all bias where that plane was steep - which is exactly the light/shadow boundary - so the shadow-map texel
+// grid showed there as blocks, also just past the boundary where skin transmission and soft lighting still
+// carry light.
+// v2 moves the lookup point off the surface along its geometric normal (rebuilt from the depth buffer, averaging
+// the four neighbour quadrants that have no depth jump) by SHADOW_NORMAL_OFFSET_TEXELS paraboloid texels x (1 - N.L),
+// and clamps the receiver-plane gradient to SHADOW_RPDB_MAX_TEXELS texels of depth change across the kernel instead
+// of dropping it. The gradient is taken from the surface itself, not the offset point: the offset is constant per
+// triangle, so its screen-space derivatives step at triangle edges and drew lines along the mesh edges (v2.1).
+// v2.4 replaces the fixed 8-tap spiral, whose taps showed the texel blocks along shadow edges, with the 5x5
+// optimised PCF from The Witness (9 bilinear compares weighted to a smooth tent; MJP's Shadows sample).
+// v2.5 widens it to the 7x7 version (16 bilinear compares) for softer shadow edges overall.
+// Spot, sun and focus shadows are unchanged.
+// ---------------------------------------------------------------------------------------------
+
+static const float SHADOW_NORMAL_OFFSET_TEXELS = 1.0;  // lookup offset at grazing / back-facing receivers (v2.2: 2.0, leaked light into contact shadows)
+static const float SHADOW_RPDB_MAX_TEXELS = 4.0;       // max receiver-plane depth change across the kernel radius
+static const float SHADOW_NORMAL_MAX_JUMP = 0.02;      // relative camera-distance jump that invalidates the normal
+
+float GetShadowMapTexelSize(Texture2DArray<float4> tex)
+{
+	uint width, height, elements;
+	tex.GetDimensions(width, height, elements);
+	return 1.0 / max(width, 1u);
+}
+
+// World size of one paraboloid shadow-map texel at this light-space position (vertical axis of the stacked
+// hemispheres, the coarser one).
+float GetParaboloidTexelWorldSize(float3 positionLS, float texelSize)
+{
+	float3 direction = positionLS * rsqrt(max(dot(positionLS, positionLS), 1e-20));
+	float2 paraboloid = direction.xy / (abs(direction.z) + 1.0);
+	return length(positionLS) * 8.0 * texelSize / (1.0 + dot(paraboloid, paraboloid));
+}
+
+// xy: compare-value gradient per shadow-map UV, z: slope bias. Must be called in uniform control flow.
+float3 GetShadowReceiverPlane(float2 shadowMapUv, float compareValue, float radius, float texelSize, float maxAdjust, out bool clamped)
+{
+	const float2 duvdx = ddx_fine(shadowMapUv);
+	const float2 duvdy = ddy_fine(shadowMapUv);
+	const float dzdx = ddx_fine(compareValue);
+	const float dzdy = ddy_fine(compareValue);
+	const float det = duvdx.x * duvdy.y - duvdx.y * duvdy.x;
+	clamped = false;
+	if (abs(det) < 1e-14)
+		return 0;
+
+	float2 gradient = float2(dzdx * duvdy.y - duvdx.y * dzdy, duvdx.x * dzdy - dzdx * duvdy.x) / det;
+	const float adjust = max(abs(gradient.x), abs(gradient.y)) * radius;
+	if (adjust > maxAdjust) {
+		gradient *= maxAdjust / adjust;
+		clamped = true;
+	}
+
+	return float3(gradient, (abs(gradient.x) + abs(gradient.y)) * texelSize);
+}
+
+// ShadowMapProj and the depth-buffer rebuild only exist for the shadow-mask techniques.
+#	if defined(RENDER_SHADOWMASK_ANY)
+#	if defined(RENDER_DEPTH)
+float3 ReconstructShadowMaskPositionMS(float2 pixel)
+{
+	float2 depthUv = pixel * VPOSOffset.xy + VPOSOffset.zw;
+	float depth = TexDepthUtilitySampler.Sample(SampDepthSampler, depthUv).x;
+	depthUv = depthUv * FrameBuffer::DynamicResolutionParams2.xy;
+	float4 positionCS = float4(2 * float2(depthUv.x, -depthUv.y + 1) - 1, depth, 1);
+	float4 positionMS = mul(FrameBuffer::CameraViewProjInverse, positionCS);
+	return positionMS.xyz / positionMS.w;
+}
+#	endif
+
+float3 GetCameraFacingNormal(float3 normal, float3 positionMS)
+{
+	normal *= rsqrt(max(dot(normal, normal), 1e-20));
+	return dot(normal, positionMS) > 0 ? -normal : normal;  // positions are camera-relative
+}
+
+// xyz: geometric normal facing the camera (positions are camera-relative), w: 1 if usable.
+// Only the depth-buffer (deferred) shadow mask can rebuild it; the per-object pass gets no offset.
+float4 GetShadowReceiverNormal(float3 positionMS, float2 pixel)
+{
+#	if defined(RENDER_DEPTH)
+	const float3 left = ReconstructShadowMaskPositionMS(pixel - float2(1, 0)) - positionMS;
+	const float3 right = ReconstructShadowMaskPositionMS(pixel + float2(1, 0)) - positionMS;
+	const float3 up = ReconstructShadowMaskPositionMS(pixel - float2(0, 1)) - positionMS;
+	const float3 down = ReconstructShadowMaskPositionMS(pixel + float2(0, 1)) - positionMS;
+	const float distance = length(positionMS);
+	const float maxJump = SHADOW_NORMAL_MAX_JUMP * distance;
+	const float okLeft = abs(length(positionMS + left) - distance) < maxJump ? 1.0 : 0.0;
+	const float okRight = abs(length(positionMS + right) - distance) < maxJump ? 1.0 : 0.0;
+	const float okUp = abs(length(positionMS + up) - distance) < maxJump ? 1.0 : 0.0;
+	const float okDown = abs(length(positionMS + down) - distance) < maxJump ? 1.0 : 0.0;
+	float3 normal = GetCameraFacingNormal(cross(right, up), positionMS) * (okRight * okUp);
+	normal += GetCameraFacingNormal(cross(up, left), positionMS) * (okUp * okLeft);
+	normal += GetCameraFacingNormal(cross(left, down), positionMS) * (okLeft * okDown);
+	normal += GetCameraFacingNormal(cross(down, right), positionMS) * (okDown * okRight);
+	const float normalLength = length(normal);
+	const bool valid = normalLength > 1e-6;
+	normal = valid ? normal / normalLength : float3(0, 0, 1);
+	return float4(normal, valid ? 1.0 : 0.0);
+#	else
+	return float4(0, 0, 1, 0);
+#	endif
+}
+
+float3 GetShadowLookupOffsetLS(float3 positionLS, float4 receiverNormalMS, float texelWorldSize)
+{
+	float3 normalLS = mul(transpose(ShadowMapProj[0]), float4(receiverNormalMS.xyz, 0)).xyz;
+	normalLS *= rsqrt(max(dot(normalLS, normalLS), 1e-20));
+	const float3 lightDirectionLS = -positionLS * rsqrt(max(dot(positionLS, positionLS), 1e-20));
+	const float scale = saturate(1.0 - dot(normalLS, lightDirectionLS)) * receiverNormalMS.w;
+	return normalLS * (SHADOW_NORMAL_OFFSET_TEXELS * texelWorldSize * scale);
+}
+#	endif  // RENDER_SHADOWMASK_ANY
+
+float SampleParaboloidShadowFixed(Texture2DArray<float4> tex, SamplerComparisonState samp, float2 baseUV, float layerIndex, float compareValue, float3 receiverPlane, float radius, bool lowerHalf)
+{
+	float visibility = 0.0;
+	[unroll] for (int i = 0; i < 8; i++)
+	{
+		float2 offset = Random::SpiralSampleOffsets8[i] * radius;
+		float2 uv = baseUV + offset;
+		uv.y = lowerHalf ? max(uv.y, 0.5) : min(uv.y, 0.5);
+		visibility += tex.SampleCmpLevelZero(samp, float3(uv, layerIndex), compareValue + dot(receiverPlane.xy, offset) - receiverPlane.z).x;
+	}
+	return visibility / 8.0;
+}
+
+// 7x7 optimised PCF (The Witness, as in MJP's Shadows sample): 16 bilinear compares whose weights and offsets add up
+// to a smooth tent over 7x7 texels. The receiver-plane correction is applied from the lookup centre to each tap.
+float SampleParaboloidShadowSmooth(Texture2DArray<float4> tex, SamplerComparisonState samp, float2 baseUV, float layerIndex, float compareValue, float3 receiverPlane, float texelSize, bool lowerHalf)
+{
+	const float2 texel = baseUV / texelSize;
+	float2 corner = floor(texel + 0.5);
+	const float s = texel.x + 0.5 - corner.x;
+	const float t = texel.y + 0.5 - corner.y;
+	corner = (corner - 0.5) * texelSize;
+
+	const float4 uw = float4(5 * s - 6, 11 * s - 28, -(11 * s + 17), -(5 * s + 1));
+	const float4 u = float4((4 * s - 5) / uw.x - 3, (4 * s - 16) / uw.y - 1, -(7 * s + 5) / uw.z + 1, -s / uw.w + 3) * texelSize;
+	const float4 vw = float4(5 * t - 6, 11 * t - 28, -(11 * t + 17), -(5 * t + 1));
+	const float4 v = float4((4 * t - 5) / vw.x - 3, (4 * t - 16) / vw.y - 1, -(7 * t + 5) / vw.z + 1, -t / vw.w + 3) * texelSize;
+
+	float visibility = 0.0;
+	[unroll] for (int j = 0; j < 4; j++)
+	{
+		[unroll] for (int i = 0; i < 4; i++)
+		{
+			float2 uv = corner + float2(u[i], v[j]);
+			const float compare = compareValue + dot(receiverPlane.xy, uv - baseUV) - receiverPlane.z;
+			uv.y = lowerHalf ? max(uv.y, 0.5) : min(uv.y, 0.5);
+			visibility += uw[i] * vw[j] * tex.SampleCmpLevelZero(samp, float3(uv, layerIndex), compare).x;
+		}
+	}
+	return visibility / 2704.0;
+}
+
+#	if defined(SHADOW_TERMINATOR_DEBUG) && defined(RENDER_SHADOWMASK_ANY)
+// Debug build only: stripes where the receiver-plane gradient was clamped, checker where no normal could be built.
+float ApplyShadowTerminatorDebug(float visibility, float2 pixel, bool clamped, float4 receiverNormalMS)
+{
+	const uint2 p = uint2(pixel);
+	if (receiverNormalMS.w == 0 && ((p.x / 4 + p.y / 4) & 1))
+		return visibility * 0.25;
+	if (clamped && ((p.y / 3) & 1))
+		return visibility * 0.5;
+	return visibility;
+}
+#	endif
 
 PS_OUTPUT main(PS_INPUT input)
 {
@@ -588,6 +831,24 @@ PS_OUTPUT main(PS_INPUT input)
 
 	float shadowVisibility = 0;
 
+#			if SHADOWFILTER == 4 || SHADOWFILTER == 8
+	// Local edit (v1 2026-10-01, v2 2026-10-17): lookup point and receiver plane computed before the branch so the
+	// screen-space derivatives stay defined
+	float pbTexelSize = GetShadowMapTexelSize(TexShadowMapSamplerComp);
+	float3 pbSurfacePositionLS = unadjustedPositionLS.xyz / unadjustedPositionLS.w;
+	float pbTexelWorldSize = GetParaboloidTexelWorldSize(pbSurfacePositionLS, pbTexelSize);
+	float3 pbSurfaceLightDirection = normalize(normalize(pbSurfacePositionLS) + float3(0, 0, 1));
+	float2 pbSurfaceUv = pbSurfaceLightDirection.xy / pbSurfaceLightDirection.z * 0.5 + 0.5;
+	float pbSurfaceCompareValue = saturate(length(pbSurfacePositionLS) / ShadowLightParam.x) - AlphaTestRef.y;
+	bool pbClamped;
+	float3 pbReceiverPlane = GetShadowReceiverPlane(pbSurfaceUv, pbSurfaceCompareValue, 3.5 * pbTexelSize, pbTexelSize, SHADOW_RPDB_MAX_TEXELS * pbTexelWorldSize / ShadowLightParam.x, pbClamped);
+	float4 pbReceiverNormal = GetShadowReceiverNormal(positionMS.xyz, input.PositionCS.xy);
+	float3 pbPositionLS = pbSurfacePositionLS + GetShadowLookupOffsetLS(pbSurfacePositionLS, pbReceiverNormal, pbTexelWorldSize);
+	float3 pbLightDirection = normalize(normalize(pbPositionLS) + float3(0, 0, 1));
+	float2 pbShadowMapUv = pbLightDirection.xy / pbLightDirection.z * 0.5 + 0.5;
+	float pbShadowMapCompareValue = saturate(length(pbPositionLS) / ShadowLightParam.x) - AlphaTestRef.y;
+#			endif
+
 	if (unadjustedPositionLS.z * 0.5 + 0.5 >= 0) {
 		float3 positionLS = unadjustedPositionLS.xyz / unadjustedPositionLS.w;
 		float3 lightDirection = normalize(normalize(positionLS) + float3(0, 0, 1));
@@ -603,7 +864,10 @@ PS_OUTPUT main(PS_INPUT input)
 #			elif SHADOWFILTER == 2
 		shadowVisibility = SampleShadow3x3(TexShadowMapSamplerComp, SampShadowMapSamplerComp, shadowMapUv, EndSplitDistances.x, shadowMapCompareValue, ShadowSampleParam.zw);
 #			elif SHADOWFILTER == 4 || SHADOWFILTER == 8
-		shadowVisibility = SampleDualParaboloidShadowPCF(TexShadowMapSamplerComp, SampShadowMapSamplerComp, shadowMapUv, EndSplitDistances.x, shadowMapCompareValue, rotationMatrix, ShadowSampleParam.z, false);
+		shadowVisibility = SampleParaboloidShadowSmooth(TexShadowMapSamplerComp, SampShadowMapSamplerComp, pbShadowMapUv, EndSplitDistances.x, pbShadowMapCompareValue, pbReceiverPlane, pbTexelSize, false);
+#				if defined(SHADOW_TERMINATOR_DEBUG)
+		shadowVisibility = ApplyShadowTerminatorDebug(shadowVisibility, input.PositionCS.xy, pbClamped, pbReceiverNormal);
+#				endif
 #			endif
 	} else {
 		shadowVisibility = 1;
@@ -634,7 +898,22 @@ PS_OUTPUT main(PS_INPUT input)
 #			elif SHADOWFILTER == 2
 	shadowVisibility = SampleShadow3x3(TexShadowMapSamplerComp, SampShadowMapSamplerComp, shadowMapUv, EndSplitDistances.x, shadowMapCompareValue, ShadowSampleParam.zw);
 #			elif SHADOWFILTER == 4 || SHADOWFILTER == 8
-	shadowVisibility = SampleDualParaboloidShadowPCF(TexShadowMapSamplerComp, SampShadowMapSamplerComp, shadowMapUv, EndSplitDistances.x, shadowMapCompareValue, rotationMatrix, ShadowSampleParam.z, lowerHalf);
+	// Local edit (v2.2 2026-10-17): offset lookup point, clamped receiver plane taken from the surface itself
+	float dpbTexelSize = GetShadowMapTexelSize(TexShadowMapSamplerComp);
+	float dpbTexelWorldSize = GetParaboloidTexelWorldSize(positionLS, dpbTexelSize);
+	float4 dpbReceiverNormal = GetShadowReceiverNormal(positionMS.xyz, input.PositionCS.xy);
+	float3 dpbPositionLS = positionLS + GetShadowLookupOffsetLS(positionLS, dpbReceiverNormal, dpbTexelWorldSize);
+	bool dpbLowerHalf = dpbPositionLS.z * 0.5 + 0.5 < 0;
+	float dpbCompareValue = saturate(length(dpbPositionLS) / ShadowLightParam.x) - AlphaTestRef.y;
+	float3 dpbLightDirection = normalize(normalize(dpbPositionLS) + (dpbLowerHalf ? float3(0, 0, -1) : float3(0, 0, 1)));
+	float2 dpbShadowMapUv = dpbLightDirection.xy / dpbLightDirection.z * 0.5 + 0.5;
+	dpbShadowMapUv.y = dpbLowerHalf ? 1.0 - 0.5 * dpbShadowMapUv.y : 0.5 * dpbShadowMapUv.y;
+	bool dpbClamped;
+	float3 receiverPlane = GetShadowReceiverPlane(shadowMapUv, shadowMapCompareValue, 3.5 * dpbTexelSize, dpbTexelSize, SHADOW_RPDB_MAX_TEXELS * dpbTexelWorldSize / ShadowLightParam.x, dpbClamped);
+	shadowVisibility = SampleParaboloidShadowSmooth(TexShadowMapSamplerComp, SampShadowMapSamplerComp, dpbShadowMapUv, EndSplitDistances.x, dpbCompareValue, receiverPlane, dpbTexelSize, dpbLowerHalf);
+#				if defined(SHADOW_TERMINATOR_DEBUG)
+	shadowVisibility = ApplyShadowTerminatorDebug(shadowVisibility, input.PositionCS.xy, dpbClamped, dpbReceiverNormal);
+#				endif
 #			endif
 
 	shadowColor.xyzw = fadeFactor * shadowVisibility;

@@ -505,6 +505,13 @@ namespace SharedData
 		float windowWidth;
 	};
 
+	struct SoftBodySettings
+	{
+		float PressureBlanch;  // 0 .. 1: how pale fully pressed skin turns
+		uint DebugView;        // 0 off, 1 pressure, 2 stretch, 3 curve weight
+		float2 pad;
+	};
+
 	cbuffer FeatureData : register(b6)
 	{
 		GrassLightingSettings grassLightingSettings;
@@ -533,6 +540,7 @@ namespace SharedData
 		HorizonFixSettings horizonFixSettings;
 		PhysSkyData physSkyData;
 		PseudoSunBounceSettings pseudoSunBounceSettings;
+		SoftBodySettings softBodySettings;
 	};
 
 	Texture2D<float4> DepthTexture : register(t17);
