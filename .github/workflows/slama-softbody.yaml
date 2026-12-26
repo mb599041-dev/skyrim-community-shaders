@@ -45,6 +45,9 @@ jobs:
 
             - name: Build the plugin
               shell: pwsh
+              env:
+                  # This source predates the compiler's C4864 (optional 'template' keyword), which /WX makes an error
+                  CXXFLAGS: /wd4864
               run: |
                   cmake --preset ALL -DBUILD_SHADER_TESTS=OFF -DZIP_TO_DIST=OFF -DAIO_ZIP_TO_DIST=OFF -DAUTO_PLUGIN_DEPLOYMENT=OFF
                   if ($LASTEXITCODE) { exit $LASTEXITCODE }
